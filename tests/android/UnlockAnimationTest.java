@@ -146,6 +146,17 @@ public class UnlockAnimationTest {
         check(ignored.reconcile(true, true, retry), "still lit after the retry wait: press");
         ignored.cancel();
         check(!ignored.reconcile(true, true, retry + 5000), "cancelled: no press");
+
+        // A want recorded while the panel reconnects survives until its first report,
+        // but not forever: a stale want must not press over later use.
+        UnlockAnimation.LockGate reconnecting = new UnlockAnimation.LockGate();
+        check(!reconnecting.want(false, false, true, 0), "reconnecting: want recorded");
+        check(reconnecting.reconcile(true, false, 5000),
+                "first report after reconnect, dark and wanted awake: press");
+        UnlockAnimation.LockGate stale = new UnlockAnimation.LockGate();
+        check(!stale.want(false, false, true, 0), "reconnecting: want recorded");
+        check(!stale.reconcile(true, false, UnlockAnimation.LOCK_WANT_TIMEOUT_MS + 1),
+                "stale want: no press");
     }
 
     public static void main(String[] args) {

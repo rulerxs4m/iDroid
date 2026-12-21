@@ -31,6 +31,12 @@ final class UnlockAnimation {
      * has not landed by then was not taken, not merely slow.
      */
     static final long SIDE_BUTTON_RETRY_MS = 3000;
+    /**
+     * How long a wanted state may wait for the panel to report (a reconnect, a slow
+     * sleep) before it is stale: a want from minutes ago must not press the button
+     * over whatever the user has done since.
+     */
+    static final long LOCK_WANT_TIMEOUT_MS = 30_000;
 
     /**
      * The Lock Screen setting's state: which side of the lock iOS should be on, against
@@ -46,10 +52,12 @@ final class UnlockAnimation {
         private Boolean wanted;  // TRUE: locked (dark), FALSE: awake (lit), null: no want
         private Boolean inFlight;  // direction of a press not yet confirmed by a report
         private long pressedAt;
+        private long wantedAt;
 
         /** The user is leaving (lock) or back (wake). True: press the side button now. */
         boolean want(boolean lock, boolean panelKnown, boolean panelOn, long now) {
             wanted = lock;
+            wantedAt = now;
             return reconcile(panelKnown, panelOn, now);
         }
 
@@ -61,7 +69,12 @@ final class UnlockAnimation {
          * and the report after it is the one that decides.
          */
         boolean reconcile(boolean panelKnown, boolean panelOn, long now) {
-            if (wanted == null || !panelKnown) return false;
+            if (wanted == null) return false;
+            if (now - wantedAt > LOCK_WANT_TIMEOUT_MS) {
+                cancel();
+                return false;
+            }
+            if (!panelKnown) return false;
             boolean settling = inFlight != null && now - pressedAt < SIDE_BUTTON_RETRY_MS;
             if (panelOn != wanted) {  // locked is dark, awake is lit: already there
                 if (settling && inFlight != wanted) return false;

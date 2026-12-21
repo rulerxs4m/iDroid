@@ -1004,11 +1004,14 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         boolean known, on;
         synchronized (lock) {
             if (watch || mac || zoomButton != null || failed || externalHolder != null
-                    || splashStart != 0 || !up(now)) {
+                    || splashStart != 0) {
                 lockGate.cancel();  // a booting or failed guest is not pressed
                 return;
             }
-            known = panelKnown;
+            // A guest still reconnecting is not a reason to drop the want: record it
+            // against an unknown panel and let the first power report decide, or a
+            // quick return finds iOS still locked behind a dark panel.
+            known = panelKnown && up(now) && link != null;
             on = panelOn;
         }
         if (lockGate.want(locking, known, on, now)) pressSideButton();
@@ -1016,6 +1019,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     /** A panel power report landed: press if the guest is on the wrong side. Main thread. */
     private void reconcileGuestLock() {
+        synchronized (lock) {
+            if (failed || splashStart != 0 || externalHolder != null) {
+                lockGate.cancel();
+                return;
+            }
+        }
         if (lockGate.reconcile(panelKnown, panelOn, SystemClock.uptimeMillis()))
             pressSideButton();
     }
