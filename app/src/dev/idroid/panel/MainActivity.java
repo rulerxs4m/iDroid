@@ -344,6 +344,7 @@ public final class MainActivity extends Activity {
         Device device = Device.current(this);
         watch = device == Device.WATCH;
         mac = device == Device.MAC;
+        phone = device == Device.PHONE;
         lastDensityDpi = getResources().getConfiguration().densityDpi;
         if (mac) {
             syncMacDisplay();
@@ -355,6 +356,8 @@ public final class MainActivity extends Activity {
                     () -> { if (panel != null) panel.resyncOrientation(); });
         }
         panel = new PanelView(this);
+        if (phone) getSharedPreferences("panel", MODE_PRIVATE)
+                .registerOnSharedPreferenceChangeListener(unlockPrefChanged);
         if (orientationLock != null) {
             panel.onOrientationResynced(orientationLock::onOrientationSettled);
             applyRequestedOrientation(orientationLock.initialRequestedOrientation());
@@ -875,6 +878,116 @@ public final class MainActivity extends Activity {
     /** Opt-in: normal AudioTrack path so system audio effects (Dolby, spatial) apply. */
     static final String AUDIO_EFFECTS = "audio-effects";
     private boolean resumed;
+    private boolean phone;
+    /**
+     * The panel is being entered: this activity is new, it was stopped, or Android's screen
+     * went off. The next resume plays the unlock transition where Settings asks for it;
+     * a pause alone (a dialog, a permission) is not an entry and does not set this.
+     */
+    private boolean unlockEntryPending = true;
+    private boolean started;
+    private boolean unlockReceiverRegistered;
+    private final android.content.BroadcastReceiver unlockReceiver =
+            new android.content.BroadcastReceiver() {
+                @Override
+                public void onReceive(android.content.Context context, android.content.Intent intent) {
+                    if (android.content.Intent.ACTION_SCREEN_OFF.equals(intent.getAction())) {
+                        unlockEntryPending = true;
+                        if (panel != null) {
+                            panel.cancelUnlockAnimation();
+                            // Android's screen going off locks iOS too, where its Lock
+                            // Screen is asked for; waking it is the return's work.
+                            if (lockScreen() && !isInPictureInPictureMode()) panel.lockGuest();
+                        }
+                    } else if (android.content.Intent.ACTION_USER_PRESENT.equals(intent.getAction())) {
+                        // Unlocked with iDroid in front: settle now. Behind another app, the
+                        // entry that follows is the transition, so this only marks it. In
+                        // picture-in-picture there is no transition to mark for later.
+                        if (resumed && !isInPictureInPictureMode()) {
+                            // This broadcast is the entry playing: consume any pending mark
+                            // (a resume that found the keyguard still locked), or a later
+                            // pause alone would replay the transition.
+                            unlockEntryPending = false;
+                            if (lockScreen()) {
+                                if (panel != null) panel.wakeGuest();
+                            } else armUnlockAnimation(true);
+                        } else if (!isInPictureInPictureMode()) unlockEntryPending = true;
+                    }
+                }
+            };
+    /** Settings can flip the switch beside a started panel (split-screen): follow it live. */
+    private final android.content.SharedPreferences.OnSharedPreferenceChangeListener
+            unlockPrefChanged = (prefs, key) -> {
+                if (!UnlockAnimation.PREF.equals(key)
+                        && !UnlockAnimation.LOCK_PREF.equals(key)) return;
+                if (prefs.getBoolean(UnlockAnimation.PREF, false)
+                        || prefs.getBoolean(UnlockAnimation.LOCK_PREF, false))
+                    registerUnlockReceiver();
+                else {
+                    unregisterUnlockReceiver();
+                    if (panel != null) {
+                        panel.cancelUnlockAnimation();
+                        panel.cancelGuestLock();
+                    }
+                }
+                if (!prefs.getBoolean(UnlockAnimation.LOCK_PREF, false) && panel != null)
+                    panel.cancelGuestLock();  // zoom alone never presses the button
+            };
+
+    /** Settings asks for iOS's own Lock Screen on leaving and returning. */
+    private boolean lockScreen() {
+        return phone && getSharedPreferences("panel", MODE_PRIVATE)
+                .getBoolean(UnlockAnimation.LOCK_PREF, false);
+    }
+
+    /**
+     * Listens for Android's screen going off and the user coming back past its lock, while
+     * this activity is started and the transition is switched on. Stopped, the entry that
+     * follows is already marked, so nothing needs to listen in the background.
+     */
+    private void registerUnlockReceiver() {
+        if (!phone || !started || unlockReceiverRegistered) return;
+        android.content.SharedPreferences prefs =
+                getSharedPreferences("panel", MODE_PRIVATE);
+        if (!prefs.getBoolean(UnlockAnimation.PREF, false)
+                && !prefs.getBoolean(UnlockAnimation.LOCK_PREF, false)) return;
+        android.content.IntentFilter unlock = new android.content.IntentFilter();
+        unlock.addAction(android.content.Intent.ACTION_SCREEN_OFF);
+        unlock.addAction(android.content.Intent.ACTION_USER_PRESENT);
+        if (Build.VERSION.SDK_INT >= 33)
+            registerReceiver(unlockReceiver, unlock, android.content.Context.RECEIVER_NOT_EXPORTED);
+        else registerReceiver(unlockReceiver, unlock);
+        unlockReceiverRegistered = true;
+    }
+
+    private void unregisterUnlockReceiver() {
+        if (!unlockReceiverRegistered) return;
+        unregisterReceiver(unlockReceiver);
+        unlockReceiverRegistered = false;
+    }
+
+    /**
+     * Plays the unlock transition where it is switched on and Android allows animation.
+     * `userPresent` is Android's own word that its lock is past, so it is not second-guessed
+     * against the keyguard state, which can lag the broadcast.
+     */
+    private void armUnlockAnimation(boolean userPresent) {
+        if (!phone || panel == null || isFinishing() || isDestroyed()
+                || isInPictureInPictureMode()) return;
+        if (!getSharedPreferences("panel", MODE_PRIVATE)
+                .getBoolean(UnlockAnimation.PREF, false)) return;
+        if (android.provider.Settings.Global.getFloat(getContentResolver(),
+                android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f) return;
+        if (!userPresent) {
+            android.app.KeyguardManager keyguard =
+                    getSystemService(android.app.KeyguardManager.class);
+            if (keyguard != null && keyguard.isKeyguardLocked()) {
+                unlockEntryPending = true;  // the user-present broadcast is the moment, not this
+                return;
+            }
+        }
+        panel.armUnlockAnimation();
+    }
 
     static boolean hasPip(android.content.Context c) {
         return c.getPackageManager().hasSystemFeature(android.content.pm.PackageManager.FEATURE_PICTURE_IN_PICTURE);
@@ -974,6 +1087,8 @@ public final class MainActivity extends Activity {
             inputFocus(false);
             if (bootHelp != null) bootHelp.hide();
             syncPerformanceOverlay(true);
+            unlockEntryPending = false;  // no stale entry to replay after picture-in-picture
+            panel.cancelUnlockAnimation();
             panel.cancelTouches();
             if (camera != null) camera.pause();
             getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -1062,6 +1177,17 @@ public final class MainActivity extends Activity {
         applyImmersiveMode();
         if (panel != null) panel.refreshGestureExclusion();
         syncPerformanceOverlay(isInPictureInPictureMode());
+        registerUnlockReceiver();
+        if (unlockEntryPending) {
+            unlockEntryPending = false;
+            if (lockScreen() && !isInPictureInPictureMode()) {
+                android.app.KeyguardManager keyguard =
+                        getSystemService(android.app.KeyguardManager.class);
+                if (keyguard != null && keyguard.isKeyguardLocked())
+                    unlockEntryPending = true;  // user-present wakes it, not this resume
+                else if (panel != null) panel.wakeGuest();
+            } else armUnlockAnimation(false);
+        }
     }
 
     @Override
@@ -1134,6 +1260,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
+        started = true;
         if (displayManager != null) {
             if (Build.VERSION.SDK_INT >= 36) registerDisplayListenerApi36();
             else displayManager.registerDisplayListener(displayListener, volumeHandler);
@@ -1142,6 +1269,7 @@ public final class MainActivity extends Activity {
         android.content.IntentFilter powerSaveFilter = new android.content.IntentFilter(android.os.PowerManager.ACTION_POWER_SAVE_MODE_CHANGED);
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(powerSaveMode, powerSaveFilter, android.content.Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(powerSaveMode, powerSaveFilter);
+        registerUnlockReceiver();
         refreshPowerState();
         if (orientationLock != null) orientationLock.start();
         android.view.Display startDisplay = currentDisplay();
@@ -1462,6 +1590,15 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onStop() {
+        started = false;
+        unlockEntryPending = true;  // coming back from here is an entry
+        if (panel != null) {
+            panel.cancelUnlockAnimation();
+            // Leaving for another app locks iOS, where its Lock Screen is asked for.
+            // Picture-in-picture is still in front of the user, so it is not leaving.
+            if (lockScreen() && !isInPictureInPictureMode()) panel.lockGuest();
+        }
+        unregisterUnlockReceiver();
         bluetooth.stop();
         if (mic != null) { mic.focus(false); mic = null; }
         View decor = getWindow().peekDecorView();
@@ -1501,6 +1638,9 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (phone) getSharedPreferences("panel", MODE_PRIVATE)
+                .unregisterOnSharedPreferenceChangeListener(unlockPrefChanged);
+        unregisterUnlockReceiver();
         if (visible == self) visible = null;
         self.clear();
         if (Kernel.onEnd == end) Kernel.onEnd = null;
